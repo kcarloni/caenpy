@@ -1,68 +1,145 @@
 # caenpy
 
-Read and process the binary `.dat` output of the CAEN digitizer.
+Read and process binary `.dat` waveform files from our CAEN digitizer (written by
+`wavedump` / the `caen-run` acquisition wrapper) into tidy, unit-aware tables. This is a python port of [`CaenProcessing.jl`](https://github.com/Harvard-Neutrino/CaenProcessing.jl).
 
-This is a Python port of the lab's
-[`CaenProcessing.jl`](https://github.com/Harvard-Neutrino/CaenProcessing.jl).
-It keeps the same overall shape so analysis code reads almost identically
-across the two languages.
-
-## Install
-
-Editable install into a project venv (so edits here take effect immediately,
-like a `dev`'d Julia package):
-
+Editable install into your project's environment (so edits take effect immediately):
 ```bash
-pip install -e /path/to/python_packages/caenpy           # or ".[notebooks]"
+pip install -e /path/to/caenpy        # or  ".[notebooks]"  for the Jupyter extras
 ```
 
-Dependencies (declared in `pyproject.toml`): numpy, astropy (units),
-matplotlib, scipy. The optional `[notebooks]` extra adds Jupyter/ipykernel.
-
-## Usage
+## Quick start
 
 ```python
 import caenpy as cp
-import astropy.units as u
 
-run = cp.read_run(".../rundata/0622_stacked_half_length/7-inch_overlap_5min")
-d0, d1 = run[0], run[1]
+# process one channel's data file -> a table, one entry per event
+d = cp.process_data("run.dat-ch0")
 
-d0.waveform_max                  # peak heights, astropy Quantity array (mV)
-d0.waveform_max.to_value(u.mV)   # ... as plain numbers, for plotting
-
-# boolean-mask the whole per-event table at once
-coinc = (d0.waveform_max > 4*u.mV) & (d1.waveform_max > 4*u.mV)
-d0[coinc].waveform_max           # peaks of coincident events only
+# or read a whole caen-run directory (all channels + metadata) at once
+run = cp.read_run("path/to/run_dir")
+run.config            # parsed run.toml (dict)
+run[0]                # channel 0's table  (shorthand for run.data[0])
 ```
 
-### API
+## Reading data
 
-- `read_run(dir, n_evts=None) -> Run` — parse `run.toml` and process every
-  per-channel data file. `run[ch]` / `run.data[ch]` give each channel's data;
-  `run.config` is the parsed metadata.
-- `process_data(dat_file, n_evts=None) -> ChannelData` — process one
-  `run.dat-chN` file.
-- `read_waveforms(dat_file, n_evts=None) -> np.ndarray` — raw ADC samples,
-  shape `(n_events, n_samples)`, no processing.
-- `read_run_config(path) -> dict` — just the parsed `run.toml`.
+| Function | Returns | Notes |
+|---|---|---|
+| `read_waveforms(f_dat, n_evts=None)` | `ndarray` (`n_evts × n_samples`) | raw ADC samples, no processing |
+| `process_data(f_dat, n_evts=None, **kw)` | table (one entry per event) | computes the quantities below |
+| `read_run_config(path)` | `dict` | parse a `run.toml` (file *or* directory) |
+| `read_run(dir, n_evts=None, **kw)` | [`Run`](#read_run-and-the-run-object) | parse config + process every channel |
 
-Per-event `ChannelData` fields: `event_id`, `trigger_time` (s), `is_saturated`,
-`baseline`/`baseline_ADC`, `baseline_rms`/`baseline_rms_ADC`, `waveform_max`
-(mV), `peak_ADC`, `waveform_max_time` (ns), `event_time_CFD` (ns),
-`charge_integral` (pC). Physical fields are `astropy` Quantity arrays; `_ADC`
-fields are plain numpy arrays.
+`n_evts` caps how many events are read (default: all).
+
+## The processed event table
+
+`process_data` returns a `ChannelData` (one entry per event) of high-level summary quantities, some with physical units, as described below. Access a field with `d.field`; physical-unit fields are [astropy](https://docs.astropy.org/en/stable/units/) Quantity arrays and the `_ADC` fields are plain NumPy arrays.
+
+| Column | Unit | Description | Source |
+|---|---|---|---|
+| `event_id` | — | digitizer event counter | from header |
+| `trigger_time` | s | trigger timestamp (overflow-corrected) | from header |
+| `is_saturated` | — | `True` if any sample hit the ADC rail | from raw |
+| `baseline` / `baseline_ADC` | mV / ADC | pre-pulse pedestal level | from processing |
+| `baseline_rms` / `baseline_rms_ADC` | mV / ADC | noise RMS over the baseline window | from processing |
+| `waveform_max` | mV | **baseline-subtracted** pulse height | from processing |
+| `peak_ADC` | ADC | **absolute** ADC reading at the peak (pedestal *not* subtracted) | from raw |
+| `waveform_max_time` | ns | time of the peak sample | from raw |
+| `event_time_CFD` | ns | pulse-start time (constant-fraction discriminator) | from processing |
+| `charge_integral` | pC | integrated charge over the pulse window | from processing |
+
+**Raw vs. physical.** For convenience some amplitude quantities are provided in both
+physical units and raw ADC counts. The `_ADC` fields are exactly the
+pre-scaling values, so
+```
+physical == x_ADC * VOLTS_PER_ADC
+```
+
+holds for every `_ADC` pair (e.g. `baseline == baseline_ADC * VOLTS_PER_ADC`).
+
+`peak_ADC` is deliberately *separate* from this rule: it is the literal ADC value
+at the peak with the pedestal left in, so unlike `waveform_max` it is **not** just
+the pulse height in ADC units. It's handy for saturation / DC-offset checks.
+
+You can boolean-mask the whole table at once (`d[mask]`), or pull a single event as a `{field: value}` dict (`d[i]`):
+
+```python
+import astropy.units as u
+coinc = (d0.waveform_max > 4*u.mV) & (d1.waveform_max > 4*u.mV)
+d0[coinc].waveform_max     # peaks of the coincident events only
+d0[7]                      # event 7, all fields
+```
+
+### Processing details
+
+Most of the quantities above come straight from the data's header or the raw samples, but some quantities (in particular `waveform_max` and `charge_integral`) depend on the waveform's baseline, which itself requires first determining the onset of the pulse.
+
+The pulse onset and the baseline/charge windows are found event-by-event *from the waveform itself*, as follows:
+
+1. **Onset** — reported as `event_time_CFD`. A provisional pedestal (the median
+   of the whole trace) is subtracted to estimate the peak height; the onset is
+   the last pre-peak sample below `cfd_fraction` of that height (a
+   constant-fraction discriminator).
+2. **Baseline** — sets `baseline` / `baseline_ADC`, `baseline_rms` /
+   `baseline_rms_ADC`, and hence `waveform_max` (the baseline-subtracted peak
+   height). The pedestal is the mean over a `base_width`-sample window ending
+   `base_guard` samples before the onset, kept clear of the first `skip_initial`
+   samples (which can carry a digitizer settling transient); `baseline_rms` is
+   the noise RMS over that same window.
+3. **Charge** — sets `charge_integral`: the baseline-subtracted samples summed
+   from `charge_pre` samples before the onset to `charge_len` samples after it.
+
+The window sizes (in samples) are keyword arguments of the data loading functions, with the following defaults:
+
+| Keyword | Default | Meaning |
+|---|---|---|
+| `cfd_fraction` | 0.2 | onset threshold, as a fraction of the peak height |
+| `skip_initial` | 16 | samples excluded at the start of the record |
+| `base_guard` | 8 | gap between the baseline window and the onset |
+| `base_width` | 40 | width of the baseline window |
+| `charge_pre` | 8 | charge integral starts this many samples before the onset |
+| `charge_len` | 180 | length of the charge-integral window |
+| `polarity` | `"POSITIVE"` | pulse direction (`"POSITIVE"` or `"NEGATIVE"`) |
+
+No run configuration is required. Pass overrides as needed, e.g.:
+
+```python
+cp.process_data("run.dat-ch0", charge_len=220)     # one channel
+cp.read_run("path/to/run_dir", charge_len=220)     # every channel in the run
+```
+
+## `read_run` and the `Run` object
+
+For data taken using the `caen-run` script from `caen-daq` (https://github.com/kcarloni/caen-daq), the `read_run` convenience function can be used to package together the processed data with its metadata:
+
+```
+Run 'bias31V_5min'
+  bias = 31.0 V
+  run time = 300 s
+  thresholds: ch0=1200, ch1=1170
+  data: ch0=467552 evts, ch1=467552 evts
+```
+
+(in Jupyter / the Interactive Window it also displays as a rich table.) The `Run` object has the following properties and accessors:
+
+| Access | Meaning |
+|---|---|
+| `run.config` | parsed `run.toml` (`run.config["bias"]["voltage_V"]`, `run.config["channels"][ch]`, …) |
+| `run.data` | `dict` — channel number → event table |
+| `run[ch]` | shorthand for `run.data[ch]` |
+| `run.keys()` | the available channel numbers |
 
 ## Digitizer constants
 
-`VOLTS_PER_ADC`, `TIME_PER_SAMPLE`, `TIME_PER_CLOCK_CYCLE`, `R_LOAD` are
-exported, matching `CaenProcessing.jl`.
+caenpy relies on some fixed properties of the CAEN digitizer:
 
-## Relationship to CaenProcessing.jl
+| Constant | Value | Meaning |
+|---|---|---|
+| `VOLTS_PER_ADC` | 2 V / 2¹⁴ | ADC count → volts |
+| `TIME_PER_SAMPLE` | 2 ns | sampling period |
+| `TIME_PER_CLOCK_CYCLE` | 8 ns | trigger-timestamp clock (125 MHz) |
+| `R_LOAD` | 50 Ω | load resistor (for charge integral) |
 
-Faithful port: same binary format parsing, the 32-bit trigger-timestamp
-overflow correction, and the same baseline / constant-fraction-discriminator /
-charge-integral windows. One intentional difference: when no CFD crossing is
-found, `event_time_CFD` is `-1 sample` here vs `-2 samples` in the Julia
-version (a 1-indexing artifact there); all real pulses agree exactly.
-Processing is vectorized over events with numpy rather than looped.
+All four are importable from the package (`cp.VOLTS_PER_ADC`, …) as `astropy` Quantities, and are occasionally useful for converting raw quantities into physical units.
