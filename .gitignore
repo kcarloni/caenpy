@@ -1,0 +1,18 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.eggs/
+
+# Editable-install / venv artifacts
+.venv/
+*.egg-link
+
+# macOS
+.DS_Store
+
+# Editor / Jupyter
+.ipynb_checkpoints/
+.vscode/
