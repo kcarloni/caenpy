@@ -39,9 +39,12 @@ __all__ = [
     "read_run",
     "read_run_config",
     "process_data",
+    "reprocess",
     "read_waveforms",
     "Run",
     "ChannelData",
+    "Waveforms",
+    "Waveform",
     "VOLTS_PER_ADC",
     "TIME_PER_SAMPLE",
     "TIME_PER_CLOCK_CYCLE",
@@ -49,7 +52,7 @@ __all__ = [
 ]
 
 # ---------------------------------------------------------------------------
-# digitizer setup constants  (mirror CaenProcessing.jl)
+# digitizer setup constants
 # ---------------------------------------------------------------------------
 VOLTS_PER_ADC = (2 * u.V) / 2**14   # 14-bit ADC over a 2 V range
 TIME_PER_SAMPLE = 2 * u.ns          # 500 MS/s
@@ -97,15 +100,23 @@ def _read_raw(fpath: str, n_evts: int | None = None):
     return event_counter, trigger_tag, waveforms
 
 
-def read_waveforms(fpath: str, n_evts: int | None = None) -> np.ndarray:
-    """
-    Read just the raw waveforms from a single ``.dat`` file.
+def _channel_from_filename(f) -> int:
+    """Channel number parsed from a ``run.dat-chN`` filename (-1 if none)."""
+    m = _CH_FILE_RE.search(str(f))
+    return int(m.group(1)) if m else -1
 
-    Returns an int16 array of shape ``(n_events, n_samples)``; ``waveforms[i]``
-    is the i-th event's waveform in raw ADC counts.  Handy for eyeballing
-    individual pulses (see the Day-1 example).
+
+def read_waveforms(fpath: str, n_evts: int | None = None) -> "Waveforms":
     """
-    return _read_raw(fpath, n_evts)[2]
+    Read the raw waveforms from a single ``.dat`` file (no pulse processing),
+    along with each event's ``event_id`` and ``trigger_time``.
+
+    Returns a :class:`Waveforms`; index it with ``w[i]`` to get one event as a
+    :class:`Waveform`. Handy for eyeballing individual pulses.
+    """
+    event_id, trigger_tag, samples = _read_raw(fpath, n_evts)
+    trigger_time = (_correct_trigger_times(trigger_tag) * TIME_PER_CLOCK_CYCLE).to(u.s)
+    return Waveforms(samples, _channel_from_filename(fpath), event_id, trigger_time)
 
 
 def _correct_trigger_times(trigger_tag: np.ndarray) -> np.ndarray:
@@ -113,9 +124,9 @@ def _correct_trigger_times(trigger_tag: np.ndarray) -> np.ndarray:
     Undo the 32-bit overflow of the digitizer's trigger-time tag.
 
     The tag is stored as uint32 and silently wraps around.  We detect a wrap
-    by a large backward jump between consecutive triggers (same logic as
-    CaenProcessing.jl).  Returns the corrected tag as float64 (still in clock
-    ticks; multiply by TIME_PER_CLOCK_CYCLE for a real time).
+    by a large backward jump between consecutive triggers.  Returns the
+    corrected tag as float64 (still in clock ticks; multiply by
+    TIME_PER_CLOCK_CYCLE for a real time).
     """
     tags = trigger_tag.astype(np.float64)
     corrected = np.empty_like(tags)
@@ -129,6 +140,71 @@ def _correct_trigger_times(trigger_tag: np.ndarray) -> np.ndarray:
         corrected[i] = t
         prev = t
     return corrected
+
+
+# ===========================================================================
+# raw waveform containers
+# ===========================================================================
+@dataclass
+class Waveform:
+    """
+    One event's raw waveform: a 0-based, unit-carrying ``sample_times`` axis
+    (``0, dt, 2dt, …``) paired with its raw ADC ``samples``, plus provenance
+    (``channel``, ``event_id``, ``trigger_time``). ``samples`` is a view into the
+    parent :class:`Waveforms`; use ``.volts`` for the samples in physical units.
+    """
+    sample_times: u.Quantity     # ns, 0-based
+    samples: np.ndarray          # raw ADC counts
+    channel: int
+    event_id: int
+    trigger_time: u.Quantity     # s
+
+    @property
+    def volts(self) -> u.Quantity:
+        """The ADC samples converted to physical units (volts)."""
+        return (self.samples * VOLTS_PER_ADC).to(u.V)
+
+    def __len__(self):
+        return len(self.samples)
+
+    def __repr__(self):
+        return f"Waveform(ch{self.channel}, event_id {self.event_id}, {len(self.samples)} samples)"
+
+
+@dataclass
+class Waveforms:
+    """
+    Raw waveforms from one channel: the ADC matrix ``samples`` (shape
+    ``(n_events, n_samples)``) together with per-event ``event_id`` and
+    ``trigger_time``.
+
+    Index with ``w[i]`` to get the i-th event as a :class:`Waveform`. ``len(w)``
+    is the number of events, ``w.nsamples`` the samples per event, and
+    ``w.sample_times`` the shared 0-based time axis.
+    """
+    samples: np.ndarray          # (n_events, n_samples), raw ADC
+    channel: int
+    event_id: np.ndarray
+    trigger_time: u.Quantity     # (n_events,), s
+
+    def __len__(self):
+        return self.samples.shape[0]
+
+    @property
+    def nsamples(self) -> int:
+        return self.samples.shape[1]
+
+    @property
+    def sample_times(self) -> u.Quantity:
+        """The shared sample-time axis, 0-based and unit-carrying: ``0, dt, 2dt, …``."""
+        return (np.arange(self.nsamples) * TIME_PER_SAMPLE).to(u.ns)
+
+    def __getitem__(self, i: int) -> Waveform:
+        return Waveform(self.sample_times, self.samples[i], self.channel,
+                        int(self.event_id[i]), self.trigger_time[i])
+
+    def __repr__(self):
+        return f"Waveforms(ch{self.channel}, {len(self)} events × {self.nsamples} samples)"
 
 
 # ===========================================================================
@@ -147,7 +223,7 @@ _CHARGE_PRE = 8          # start the charge integral this many samples before on
 _CHARGE_LEN = 180        # ... and run it this many samples past onset
 
 
-def _process(event_counter, trigger_tag, waveforms, *,
+def _process(event_id, trigger_time, waveforms, *,
              cfd_fraction=_CFD_FRACTION, skip_initial=_SKIP_INITIAL,
              base_guard=_BASE_GUARD, base_width=_BASE_WIDTH,
              charge_pre=_CHARGE_PRE, charge_len=_CHARGE_LEN,
@@ -155,9 +231,10 @@ def _process(event_counter, trigger_tag, waveforms, *,
     """
     Compute per-event summary quantities from raw waveforms. Returns a dict.
 
-    Windows are anchored to the per-event pulse onset (see module-level
-    parameter docs). Needs no run config; `polarity` and the window sizes are
-    plain keyword arguments so config-less datasets still process.
+    `event_id` and `trigger_time` are carried through unchanged; the rest is
+    derived from `waveforms`. Windows are anchored to the per-event pulse onset
+    (see module-level parameter docs). Needs no run config; `polarity` and the
+    window sizes are plain keyword arguments so config-less datasets still process.
     """
     n, S = waveforms.shape
     rows = np.arange(n)
@@ -200,8 +277,8 @@ def _process(event_counter, trigger_tag, waveforms, *,
     is_saturated = (waveforms == 0).any(axis=1)
 
     return dict(
-        event_id=event_counter,
-        trigger_time=(_correct_trigger_times(trigger_tag) * TIME_PER_CLOCK_CYCLE).to(u.s),
+        event_id=event_id,
+        trigger_time=trigger_time,
         is_saturated=is_saturated,
         baseline=(sign * baseline * VOLTS_PER_ADC).to(u.mV),     # raw pedestal level
         baseline_ADC=sign * baseline,
@@ -317,15 +394,20 @@ class ChannelData:
         )
 
 
-def process_data(fpath: str, n_evts: int | None = None, **kwargs) -> ChannelData:
+def process_data(source, n_evts: int | None = None, **kwargs) -> ChannelData:
     """
-    Read a single ``run.dat-chN`` file and return its processed ChannelData.
+    Process a single channel into a :class:`ChannelData`.
+
+    ``source`` may be a path to a ``run.dat-chN`` file, or an already-loaded
+    :class:`Waveforms` (processed in memory, no file read -- handy for
+    re-deriving the table with different parameters; see :func:`reprocess`).
 
     Extra keyword arguments (``polarity``, ``cfd_fraction``, ``skip_initial``,
     ``base_guard``, ``base_width``, ``charge_pre``, ``charge_len``) are passed
     to the per-event processing; see :func:`_process`. Needs no run config.
     """
-    return ChannelData(**_process(*_read_raw(fpath, n_evts), **kwargs))
+    w = source if isinstance(source, Waveforms) else read_waveforms(source, n_evts)
+    return ChannelData(**_process(w.event_id, w.trigger_time, w.samples, **kwargs))
 
 
 # ===========================================================================
@@ -364,14 +446,19 @@ class Run:
     """
     A processed ``caen-run`` run directory.
 
-    - ``config`` : parsed ``run.toml`` (dict). Per-channel acquisition settings
+    - ``config``    : parsed ``run.toml`` (dict). Per-channel acquisition settings
       live under ``config["channels"][ch]``.
-    - ``data``   : ``{channel_number: ChannelData}``.
+    - ``data``      : ``{channel_number: ChannelData}``.
+    - ``waveforms`` : ``{channel_number: Waveforms}`` of raw waveforms, or
+      ``None`` if they were not loaded (see ``read_run``'s ``load_waveforms``).
+    - ``dir``       : the run directory this was read from (used by :func:`reprocess`).
 
     Access a channel with ``run[ch]`` or ``run.data[ch]``.
     """
     config: dict
     data: dict
+    waveforms: dict | None = None
+    dir: str | None = None
 
     def __getitem__(self, ch: int) -> ChannelData:
         return self.data[ch]
@@ -404,7 +491,8 @@ class Run:
         label, lines, counts = self._summary_lines()
         chans = ", ".join(f"ch{ch}={n} evts" for ch, n in counts)
         body = "".join(f"\n  {l}" for l in lines)
-        return f"Run {label!r}{body}\n  data: {chans}"
+        wf = "" if self.waveforms is None else "\n  waveforms: loaded"
+        return f"Run {label!r}{body}\n  data: {chans}{wf}"
 
     def _repr_html_(self):
         """Config + per-channel summary for Jupyter / the Interactive Window."""
@@ -412,15 +500,20 @@ class Run:
         ts = self.config.get("timestamp", "")
         cfg_html = "".join(f"<li>{l}</li>" for l in lines)
         chan_html = "".join(f"<li>ch{ch} → {n} events</li>" for ch, n in counts)
+        wf_html = "" if self.waveforms is None else (
+            "<b>waveforms</b><ul style='margin:2px 0'>"
+            + "".join(f"<li>ch{ch} → {len(self.waveforms[ch])} waveforms</li>"
+                      for ch in sorted(self.waveforms)) + "</ul>")
         return (
             f"<div><b>Run</b> {label!r}"
             f"{f' <span style=\"color:#888\">({ts})</span>' if ts else ''}"
             f"<ul style='margin:2px 0'>{cfg_html}</ul>"
-            f"<b>channels</b><ul style='margin:2px 0'>{chan_html}</ul></div>"
+            f"<b>channels</b><ul style='margin:2px 0'>{chan_html}</ul>{wf_html}</div>"
         )
 
 
-def read_run(dirpath: str, n_evts: int | None = None, **kwargs) -> Run:
+def read_run(dirpath: str, n_evts: int | None = None,
+             load_waveforms: bool = False, **kwargs) -> Run:
     """
     Read & process every per-channel data file in a ``caen-run`` run directory.
 
@@ -428,13 +521,41 @@ def read_run(dirpath: str, n_evts: int | None = None, **kwargs) -> Run:
     absent) and whose ``data`` maps each channel number to its
     :class:`ChannelData`. Extra keyword arguments are forwarded to
     :func:`process_data` (e.g. ``polarity``, ``charge_len``).
+
+    Set ``load_waveforms=True`` to also load each channel's raw waveforms into
+    the returned run's ``waveforms`` field (a ``{ch: Waveforms}`` dict); by
+    default they are not read and that field is ``None``.
     """
     config = read_run_config(dirpath)
     data = {}
+    waveforms = {} if load_waveforms else None
     for fname in _run_data_files(config, dirpath):
         m = _CH_FILE_RE.search(fname)
         if m is None:
             continue
         ch = int(m.group(1))
-        data[ch] = process_data(os.path.join(dirpath, fname), n_evts=n_evts, **kwargs)
-    return Run(config, data)
+        path = os.path.join(dirpath, fname)
+        if load_waveforms:
+            w = read_waveforms(path, n_evts)
+            waveforms[ch] = w
+            data[ch] = process_data(w, **kwargs)        # reuse the loaded waveforms
+        else:
+            data[ch] = process_data(path, n_evts=n_evts, **kwargs)
+    return Run(config, data, waveforms, dirpath)
+
+
+def reprocess(run: Run, **kwargs) -> Run:
+    """
+    Re-derive a run's per-channel tables with new processing parameters (e.g.
+    ``reprocess(run, charge_len=300)``), returning a new :class:`Run`.
+
+    If the run's raw ``waveforms`` were loaded
+    (``read_run(..., load_waveforms=True)``) they are re-processed in memory with
+    no file read; otherwise the data files are re-read from the run's ``dir``.
+    """
+    if run.waveforms is not None:
+        data = {ch: process_data(w, **kwargs) for ch, w in run.waveforms.items()}
+        return Run(run.config, data, run.waveforms, run.dir)
+    if run.dir is not None:
+        return read_run(run.dir, **kwargs)
+    raise ValueError("cannot reprocess: this Run has neither loaded waveforms nor a source dir")
